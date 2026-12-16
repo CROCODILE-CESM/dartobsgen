@@ -25,6 +25,8 @@ Everything below is importable directly from `dartobsgen`.
    dartobsgen.NNJASource
    dartobsgen.PerfectModelSource
    dartobsgen.ObsNetworkEntry
+   dartobsgen.NetworkProvider
+   dartobsgen.StaticNetwork
    dartobsgen.ObsSeqSource
 ```
 

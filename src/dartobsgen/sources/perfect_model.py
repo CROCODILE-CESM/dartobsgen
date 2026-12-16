@@ -3,60 +3,27 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
-from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
 import pandas as pd
 
 from ..model_state import ModelState, ModelStateProvider, input_files_from_nml
+from ..network import (
+    NetworkProvider,
+    ObsNetworkEntry,
+    StaticNetwork,
+    as_network_provider,
+)
 from .base import DataSource
+
+# ObsNetworkEntry used to be defined here; importing it above keeps
+# ``from dartobsgen.sources.perfect_model import ObsNetworkEntry`` working.
 
 _DART_EPOCH_PY = datetime(1601, 1, 1)
 
 # Files that must not be symlinked from pmo_run_dir into each window dir —
 # either because the window writes them or because the window patches them.
 _SKIP_LINKS = frozenset({"input.nml", "obs_seq.in", "obs_seq.out", "windows", "dart_log.out"})
-
-
-@dataclass
-class ObsNetworkEntry:
-    """One synthetic observation location and type in the observing network.
-
-    Parameters
-    ----------
-    obs_type : str
-        DART obs type name, e.g. ``"TEMPERATURE"``, ``"U_WIND_COMPONENT"``.
-    lat : float
-        Latitude in degrees.
-    lon : float
-        Longitude in degrees (-180 to 180 or 0 to 360; written to the
-        obs_seq file wrapped to 0–360 as DART requires).
-    vertical : float
-        Vertical coordinate value (units defined by ``vert_unit``).
-    vert_unit : str
-        Vertical coordinate unit string understood by DART, e.g.
-        ``"pressure (Pa)"``, ``"height (m)"``, ``"model level"``.
-    obs_err_var : float
-        Observation error variance (same units as the observed quantity,
-        squared).
-    time_offset : timedelta
-        Offset from the window's reference time at which this observation is
-        placed.  The reference time is the cycle's ``analysis_time`` (the
-        centre of the window), or the model state's valid time when a
-        ``state_provider`` is used (required because ``perfect_model_obs``
-        cannot advance large models, so obs must sit at the state time).
-        Default is ``timedelta(0)``.  Must stay within ``(-freq/2, +freq/2]``
-        or ``perfect_model_obs`` will reject the observation as outside the
-        window.
-    """
-
-    obs_type: str
-    lat: float
-    lon: float
-    vertical: float
-    vert_unit: str
-    obs_err_var: float
-    time_offset: timedelta = field(default_factory=timedelta)
 
 
 def _tail(text: str, n: int) -> str:
@@ -189,9 +156,15 @@ class PerfectModelSource(DataSource):
         Checked at construction (see :meth:`_check_run_dir`), so a run
         directory missing the executable or a file named in ``input.nml``
         fails here rather than inside ``perfect_model_obs``.
-    obs_network : list[ObsNetworkEntry]
-        The synthetic observing network.  Each entry defines one observation
-        location, type, error variance, and time offset within the window.
+    obs_network : list[ObsNetworkEntry] or NetworkProvider
+        The synthetic observing network.  A list of
+        :class:`~dartobsgen.ObsNetworkEntry` is placed, unchanged, in every
+        window (it is wrapped in a :class:`~dartobsgen.StaticNetwork`).  An
+        object implementing :class:`~dartobsgen.NetworkProvider` is asked for
+        each window's entries instead, so the network can change over time
+        (moving platforms, deployments that start part-way through the run).
+        Either way, the window's entries are then filtered to the requested
+        obs types and bounding box.
     perfect_model_obs_exe : str
         Name or path of the executable relative to the window directory.
         Default is ``"./perfect_model_obs"``.
@@ -228,12 +201,12 @@ class PerfectModelSource(DataSource):
     def __init__(
         self,
         pmo_run_dir: str,
-        obs_network: list[ObsNetworkEntry],
+        obs_network: list[ObsNetworkEntry] | NetworkProvider,
         perfect_model_obs_exe: str = "./perfect_model_obs",
         state_provider: ModelStateProvider | None = None,
     ):
         self.pmo_run_dir = os.path.abspath(pmo_run_dir)
-        self.obs_network = obs_network
+        self.obs_network: NetworkProvider = as_network_provider(obs_network)
         self.perfect_model_obs_exe = perfect_model_obs_exe
         self.state_provider = state_provider
         self._check_run_dir()
@@ -416,8 +389,10 @@ class PerfectModelSource(DataSource):
     ) -> bool:
         """Generate synthetic obs for one window via ``perfect_model_obs``.
 
-        Network entries are placed at ``analysis_time + entry.time_offset``
-        and the window ``(date0, date1]`` bounds the namelist's obs times.
+        The network is asked for the window's entries, which are placed at
+        ``ref_time + entry.time_offset``: ``ref_time`` is the analysis time,
+        or the model state's valid time when a ``state_provider`` is used.
+        The window ``(date0, date1]`` bounds the namelist's obs times.
 
         Returns
         -------
@@ -426,13 +401,21 @@ class PerfectModelSource(DataSource):
             ``output_file`` was written; ``False`` otherwise (including
             windows with no observations or no model state).
         """
-        active = [
-            e for e in self.obs_network
-            if e.obs_type in obs_types
-            and lat_min <= e.lat <= lat_max
-            and lon_min <= e.lon <= lon_max
-        ]
-        if not active:
+        def select(entries: list[ObsNetworkEntry]) -> list[ObsNetworkEntry]:
+            return [
+                e for e in entries
+                if e.obs_type in obs_types
+                and lat_min <= e.lat <= lat_max
+                and lon_min <= e.lon <= lon_max
+            ]
+
+        # A static network is the same in every window, so an empty selection
+        # can be detected before the (possibly expensive) state lookup.  Other
+        # providers need ref_time, which depends on the state, so they are
+        # asked after it.
+        if isinstance(self.obs_network, StaticNetwork) and not select(
+            self.obs_network.entries
+        ):
             return False
 
         state: ModelState | None = None
@@ -441,6 +424,16 @@ class PerfectModelSource(DataSource):
             if state is None:
                 print(f"No model state for window {date0.isoformat()}; skipping.")
                 return False
+
+        ref_time = state.valid_time if state is not None else analysis_time
+
+        active = select(
+            self.obs_network.entries_for_window(
+                date0, date1, ref_time, ref_is_state_time=state is not None
+            )
+        )
+        if not active:
+            return False
 
         # Name the scratch dir for the analysis time, so it matches the output
         # filename rather than the window's lower edge.
@@ -454,8 +447,6 @@ class PerfectModelSource(DataSource):
         obs_seq_out = os.path.join(window_dir, "obs_seq.out")
         src_nml = os.path.join(self.pmo_run_dir, "input.nml")
         dest_nml = os.path.join(window_dir, "input.nml")
-
-        ref_time = state.valid_time if state is not None else analysis_time
 
         try:
             _write_obs_seq_template(active, ref_time, obs_seq_in)

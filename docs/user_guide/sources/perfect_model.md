@@ -125,6 +125,66 @@ entry_centre = ObsNetworkEntry(..., time_offset=datetime.timedelta(0))
 entry_late = ObsNetworkEntry(..., time_offset=datetime.timedelta(hours=1))
 ```
 
+## Networks that change over time: `NetworkProvider`
+
+A plain list of `ObsNetworkEntry` is placed, unchanged, in **every** window.
+That suits a fixed array of moorings, but not ships, floats or drifters, whose
+positions move from one window to the next.
+
+For those, pass any object with an `entries_for_window` method instead of a
+list. `PerfectModelSource` calls it once per window and uses whatever it
+returns, after the usual obs type and bounding-box filter:
+
+```python
+from dartobsgen import ObsNetworkEntry, PerfectModelSource
+
+
+class ShipTrack:
+    """A ship steaming east at one degree of longitude per day."""
+
+    def __init__(self, start, lon0, lat):
+        self.start, self.lon0, self.lat = start, lon0, lat
+
+    def entries_for_window(self, date0, date1, ref_time, *, ref_is_state_time):
+        days = (ref_time - self.start).total_seconds() / 86400
+        return [
+            ObsNetworkEntry(
+                obs_type="FLOAT_TEMPERATURE",
+                lat=self.lat,
+                lon=self.lon0 + days,
+                vertical=5.0,
+                vert_unit="height (m)",
+                obs_err_var=0.04,
+            )
+        ]
+
+
+source = PerfectModelSource(
+    pmo_run_dir=PMO_RUN_DIR,
+    obs_network=ShipTrack(datetime.datetime(2020, 1, 16, 12), -160.0, 0.0),
+    state_provider=provider,
+)
+```
+
+The arguments are:
+
+| Argument | Meaning |
+|---|---|
+| `date0`, `date1` | The window `(date0, date1]`: open below, closed above |
+| `ref_time` | The time each entry's `time_offset` is measured from: the analysis time, or the model state's valid time when a `state_provider` is used |
+| `ref_is_state_time` | `True` when a `state_provider` is used. `perfect_model_obs` cannot advance a large model, so the observations should sit at `ref_time` (`time_offset` of zero) |
+
+Return an empty list for a window with no observations; no file is written
+for it. With a `state_provider`, the state is looked up before the provider
+is asked (the provider needs its valid time), so windows without a state never
+reach the provider.
+
+A list is wrapped in a {py:class}`~dartobsgen.StaticNetwork`, which is itself
+a provider that returns the same entries every time. No base class is
+needed; {py:class}`~dartobsgen.NetworkProvider` is a `typing.Protocol` you can
+use for type hints. When `generate_obs_sequences` runs in parallel, the
+provider is pickled and sent to each worker, so it must be picklable.
+
 ## MOM6 example
 
 `mom6_perfect_model.py` shows a complete ocean example: synthetic temperature
